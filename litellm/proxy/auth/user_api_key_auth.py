@@ -42,7 +42,6 @@ from litellm.proxy.auth.auth_checks import (
     common_checks,
     get_end_user_object,
     get_jwt_key_mapping_object,
-    get_key_object,
     get_project_object,
     get_team_object,
     get_user_object,
@@ -63,7 +62,16 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.handle_jwt import JWTAuthManager, JWTHandler
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
+from litellm.proxy.auth.resolvers import (
+    AuthMethod,
+    CredentialRef,
+    Principal,
+    TrustedProxyConfig,
+    resolve_network_context,
+)
+from litellm.proxy.auth.resolvers.store import DbIdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (
     _read_request_body,
@@ -758,10 +766,10 @@ async def _auto_register_jwt_mapping(
         claim_value,
     )
 
-    auto_registered_key = await get_key_object(
+    auto_registered_key = await DbIdentityStore(
+        prisma_client, user_api_key_cache
+    ).resolve_key(
         hashed_token=token_hash,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
         parent_otel_span=parent_otel_span,
         proxy_logging_obj=proxy_logging_obj,
     )
@@ -865,10 +873,8 @@ async def _resolve_jwt_to_virtual_key(
             )
         return None
     elif cached_mapping is not None:
-        return await get_key_object(
+        return await DbIdentityStore(prisma_client, user_api_key_cache).resolve_key(
             hashed_token=cached_mapping,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
             parent_otel_span=parent_otel_span,
             proxy_logging_obj=proxy_logging_obj,
         )
@@ -889,10 +895,8 @@ async def _resolve_jwt_to_virtual_key(
             value=token_hash,
             ttl=jwt_handler.litellm_jwtauth.virtual_key_mapping_cache_ttl,
         )
-        return await get_key_object(
+        return await DbIdentityStore(prisma_client, user_api_key_cache).resolve_key(
             hashed_token=token_hash,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
             parent_otel_span=parent_otel_span,
             proxy_logging_obj=proxy_logging_obj,
         )
@@ -1493,10 +1497,10 @@ async def _user_api_key_auth_builder(
             ## Check CACHE
             try:
                 with tracer.trace("litellm.proxy.auth.get_key_object_check_cache"):
-                    valid_token = await get_key_object(
+                    valid_token = await DbIdentityStore(
+                        prisma_client, user_api_key_cache
+                    ).resolve_key(
                         hashed_token=hash_token(api_key),
-                        prisma_client=prisma_client,
-                        user_api_key_cache=user_api_key_cache,
                         parent_otel_span=parent_otel_span,
                         proxy_logging_obj=proxy_logging_obj,
                         check_cache_only=True,
@@ -1679,10 +1683,10 @@ async def _user_api_key_auth_builder(
 
             try:
                 with tracer.trace("litellm.proxy.auth.get_key_object_from_db"):
-                    valid_token = await get_key_object(
+                    valid_token = await DbIdentityStore(
+                        prisma_client, user_api_key_cache
+                    ).resolve_key(
                         hashed_token=api_key,
-                        prisma_client=prisma_client,
-                        user_api_key_cache=user_api_key_cache,
                         parent_otel_span=parent_otel_span,
                         proxy_logging_obj=proxy_logging_obj,
                     )
@@ -2501,6 +2505,34 @@ def _should_skip_budget_checks(
     return False
 
 
+def _resolve_request_principal(
+    request: Request, valid_token: UserAPIKeyAuth
+) -> Principal:
+    """Project the resolved identity into one per-request Principal, off the key
+    object the builder already fetched, and stamp the request network context
+    onto it once. X-Forwarded-For is only trusted when the operator configured
+    ``trusted_proxy_ranges``; otherwise the direct peer is authoritative.
+
+    credential_ref and a stable subject fallback are always set off the token so
+    the Principal can never be anonymous, even for a keyless service-account key
+    with no user or alias."""
+    cidrs = get_trusted_proxy_cidrs()
+    network = resolve_network_context(
+        request,
+        TrustedProxyConfig(use_forwarded_for=bool(cidrs), trusted_proxy_cidrs=cidrs),
+    )
+    auth_method = (
+        AuthMethod.BEARER_JWT if valid_token.jwt_claims else AuthMethod.API_KEY
+    )
+    return DbIdentityStore.principal_from_key(
+        valid_token,
+        auth_method=auth_method,
+        network=network,
+        subject_fallback=valid_token.token,
+        credential_ref=CredentialRef(token_id=valid_token.token),
+    )
+
+
 @tracer.wrap()
 async def user_api_key_auth(
     request: Request,
@@ -2615,6 +2647,22 @@ async def user_api_key_auth(
         model=request_data.get("model") if isinstance(request_data, dict) else None,
     )
     user_api_key_auth_obj.request_route = normalize_request_route(route)
+
+    # Resolve caller identity once, here at the seam, into a single per-request
+    # Principal projected off the key object the builder already fetched (no
+    # second lookup). Downstream consumers read identity off this instead of
+    # re-resolving it. Additive and defensive: a projection failure must never
+    # reject an already-authenticated request, so it is left unset on failure;
+    # any future consumer must treat a missing principal as deny, not allow.
+    try:
+        request.state.principal = _resolve_request_principal(
+            request, user_api_key_auth_obj
+        )
+    except Exception as e:
+        verbose_proxy_logger.debug(
+            "Principal projection at auth seam failed (non-fatal): %s", e
+        )
+
     return user_api_key_auth_obj
 
 
